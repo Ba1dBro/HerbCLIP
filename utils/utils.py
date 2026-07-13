@@ -1,0 +1,178 @@
+import math
+from functools import partial
+
+import re
+import numpy as np
+from PIL import Image
+
+from .utils_aug import center_crop, resize
+
+
+def letterbox_image(image, size, letterbox_image):
+    w, h = size
+    iw, ih = image.size
+    if letterbox_image:
+        scale = min(w / iw, h / ih)
+        nw = int(iw * scale)
+        nh = int(ih * scale)
+
+        image = image.resize((nw, nh), Image.BICUBIC)
+        new_image = Image.new('RGB', size, (128, 128, 128))
+        new_image.paste(image, ((w - nw) // 2, (h - nh) // 2))
+    else:
+        if h == w:
+            new_image = resize(image, h)
+        else:
+            new_image = resize(image, [h, w])
+        new_image = center_crop(new_image, [h, w])
+    return new_image
+
+
+def cvtColor(image):
+    if len(np.shape(image)) == 3 and np.shape(image)[2] == 3:
+        return image
+    else:
+        image = image.convert('RGB')
+    return image
+
+
+def preprocess_input(x):
+    x /= 255
+    x -= np.array((0.48145466, 0.4578275, 0.40821073))
+    x /= np.array((0.26862954, 0.26130258, 0.27577711))
+    return x
+
+
+def pre_caption(caption, max_words):
+    caption = re.sub(
+        r"([,.'!?\"()*#:;~])",
+        '',
+        caption.lower(),
+    ).replace('-', ' ').replace('/', ' ').replace('<person>', 'person')
+
+    caption = re.sub(
+        r"\s{2,}",
+        ' ',
+        caption,
+    )
+    caption = caption.rstrip('\n')
+    caption = caption.strip(' ')
+
+    caption_words = caption.split(' ')
+    if len(caption_words) > max_words:
+        caption = ' '.join(caption_words[:max_words])
+
+    return caption
+
+
+def get_configs(phi):
+    if phi == "openai/VIT-B-32":
+        config = dict(
+            bert_type="openai",
+            embed_dim=512,
+
+            input_resolution=224,
+            vision_layers=12,
+            vision_width=768,
+            vision_patch_size=32,
+
+            transformer_layers=12,
+            transformer_width=512,
+            transformer_heads=8,
+            vocab_size=49408,
+            huggingface_model_name=None
+        )
+    elif phi == "openai/VIT-B-16":
+        config = dict(
+            bert_type="openai",
+            embed_dim=512,
+
+            input_resolution=224,
+            vision_layers=12,
+            vision_width=768,
+            vision_patch_size=16,
+
+            transformer_layers=12,
+            transformer_width=512,
+            transformer_heads=8,
+            vocab_size=49408,
+            huggingface_model_name=None
+        )
+    elif phi == "self-cn/VIT-B-32":
+        config = dict(
+            bert_type="huggingface",
+            embed_dim=512,
+
+            input_resolution=224,
+            vision_layers=12,
+            vision_width=768,
+            vision_patch_size=32,
+
+            transformer_layers=None,
+            transformer_width=None,
+            transformer_heads=None,
+            vocab_size=None,
+            huggingface_model_name="bert-base-chinese"
+        )
+    else:
+        raise ValueError(phi + " is not support yet.")
+    return config
+
+
+def get_lr(optimizer):
+    for param_group in optimizer.param_groups:
+        return param_group['lr']
+
+
+def get_lr_scheduler(lr_decay_type, lr, min_lr, total_iters, warmup_iters_ratio=0.1, warmup_lr_ratio=0.1,
+                     no_aug_iter_ratio=0.3, step_num=10):
+    def yolox_warm_cos_lr(lr, min_lr, total_iters, warmup_total_iters, warmup_lr_start, no_aug_iter, iters):
+        if iters <= warmup_total_iters:
+            lr = (lr - warmup_lr_start) * pow(iters / float(warmup_total_iters), 2) + warmup_lr_start
+        elif iters >= total_iters - no_aug_iter:
+            lr = min_lr
+        else:
+            lr = min_lr + 0.5 * (lr - min_lr) * (
+                1.0
+                + math.cos(
+                    math.pi
+                    * (iters - warmup_total_iters)
+                    / (total_iters - warmup_total_iters - no_aug_iter)
+                )
+            )
+        return lr
+
+    def step_lr(lr, decay_rate, step_size, iters):
+        if step_size < 1:
+            raise ValueError("step_size must above 1.")
+        n = iters // step_size
+        out_lr = lr * decay_rate ** n
+        return out_lr
+
+    if lr_decay_type == "cos":
+        warmup_total_iters = min(max(warmup_iters_ratio * total_iters, 1), 3)
+        warmup_lr_start = max(warmup_lr_ratio * lr, 1e-6)
+        no_aug_iter = min(max(no_aug_iter_ratio * total_iters, 1), 15)
+        func = partial(yolox_warm_cos_lr, lr, min_lr, total_iters, warmup_total_iters, warmup_lr_start, no_aug_iter)
+    else:
+        decay_rate = (min_lr / lr) ** (1 / (step_num - 1))
+        step_size = total_iters / step_num
+        func = partial(step_lr, lr, decay_rate, step_size)
+
+    return func
+
+
+def set_optimizer_lr(optimizer, lr_scheduler_func, epoch):
+    lr = lr_scheduler_func(epoch)
+    for param_group in optimizer.param_groups:
+        param_group['lr'] = lr
+
+
+def show_config(**kwargs):
+    print('Configurations:')
+    print('-' * 70)
+    print('|%25s | %40s|' % ('keys', 'values'))
+    print('-' * 70)
+    for key, value in kwargs.items():
+        print('|%25s | %40s|' % (str(key), str(value)))
+    print('-' * 70)
